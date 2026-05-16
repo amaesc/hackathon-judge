@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0d9488" />
+  <title>Judge · Hackathon Judge</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="title"><span class="dot"></span> <span id="roleLabel"></span></div>
+    <div class="topbar-right">
+      <span class="user" id="userName"></span>
+      <div id="topControls" class="row"></div>
+      <button class="logout" id="logoutBtn" onclick="logout()"></button>
+    </div>
+  </div>
+
+  <div class="container">
+    <div id="alert"></div>
+    <div id="content"></div>
+  </div>
+
+  <script src="/js/i18n.js"></script>
+  <script src="/js/common.js"></script>
+  <script>
+    // =============== STATE ===============
+    // Linear flow: hackathon-picker → phase-picker → team-list → team-score
+    //              with optional sidetrip to → live-progress
+    let viewMode = 'hackathon-picker';
+    let myHackathons = [];
+    let selectedHackathonId = null;
+    let phases = [];
+    let selectedPhaseId = null;
+    let phaseData = null;       // { phase, template, teams: [{team, scored}] }
+    let scoringTeam = null;     // { team, phase, template, existing }
+    let scoreState = {};
+    let pollTimer = null;
+    let countdownTimer = null;
+    let timersByTeam = {};      // { teamId: {duration_seconds, started_at} }
+    let progressData = null;    // for live progress view
+
+    function applyChrome() {
+      document.getElementById('roleLabel').textContent = 'Judge';
+      document.getElementById('logoutBtn').textContent = t('sign_out');
+      rerender();
+    }
+
+    function rerender() {
+      if (viewMode === 'hackathon-picker') return renderHackathonPicker();
+      if (viewMode === 'phase-picker') return renderPhasePicker();
+      if (viewMode === 'team-list') return renderTeamList();
+      if (viewMode === 'team-score') return renderScoringForm();
+      if (viewMode === 'live-progress') return renderProgress();
+    }
+
+    (async function boot() {
+      try {
+        const me = await api('/api/auth/me');
+        document.getElementById('userName').textContent = me.name;
+        if (me.role !== 'judge') { location.href = '/admin'; return; }
+      } catch { return; }
+
+      renderTopControls();
+      applyChrome();
+      window.addEventListener('hj-lang-change', applyChrome);
+
+      try { myHackathons = await api('/api/judge/hackathons'); }
+      catch { myHackathons = []; }
+
+      if (myHackathons.length === 0) return renderNoHackathons();
+      if (myHackathons.length === 1) {
+        selectedHackathonId = myHackathons[0].id;
+        return goToPhasePicker();
+      }
+      renderHackathonPicker();
+    })();
+
+    function renderNoHackathons() {
+      document.getElementById('content').innerHTML = `
+        <div class="card">
+          <h2>${t('waiting_evaluation')}</h2>
+          <p>${t('waiting_desc')}</p>
+        </div>`;
+    }
+
+    // =============== HACKATHON PICKER ===============
+    function renderHackathonPicker() {
+      viewMode = 'hackathon-picker';
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      const content = document.getElementById('content');
+      content.innerHTML = `
+        <div class="card">
+          <h2>${t('pick_a_hackathon')}</h2>
+          <p class="text-sm">${t('pick_hackathon_subtitle')}</p>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+            ${myHackathons.map(h => `
+              <button class="btn-block btn-secondary" data-pick-hack="${h.id}" style="text-align:left;padding:14px">
+                <div style="font-weight:700;font-size:1rem">${escapeHtml(h.name)}</div>
+                ${h.description ? `<div class="text-xs text-muted" style="margin-top:4px">${escapeHtml(h.description)}</div>` : ''}
+              </button>
+            `).join('')}
+          </div>
+        </div>`;
+      content.querySelectorAll('[data-pick-hack]').forEach(b => {
+        b.addEventListener('click', () => {
+          selectedHackathonId = Number(b.dataset.pickHack);
+          goToPhasePicker();
+        });
+      });
+    }
+
+    // =============== PHASE PICKER ===============
+    async function goToPhasePicker() {
+      viewMode = 'phase-picker';
+      try { phases = await api(`/api/judge/phases?hackathonId=${selectedHackathonId}`); }
+      catch { phases = []; }
+      renderPhasePicker();
+    }
+
+    function renderPhasePicker() {
+      viewMode = 'phase-picker';
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      const content = document.getElementById('content');
+      const currentHack = myHackathons.find(h => h.id === selectedHackathonId);
+      const switchBtn = myHackathons.length > 1
+        ? `<div style="text-align:right;margin-bottom:10px">
+             <button class="btn-sm btn-secondary" id="switchHackBtn">${t('switch_hackathon')}</button>
+           </div>` : '';
+
+      if (phases.length === 0) {
+        content.innerHTML = `
+          ${switchBtn}
+          <div class="card">
+            <h2>${escapeHtml(currentHack?.name || '')}</h2>
+            <div class="empty">${t('no_phases_yet')}</div>
+          </div>`;
+        wireHackSwitch();
+        return;
+      }
+
+      content.innerHTML = `
+        ${switchBtn}
+        <div class="card">
+          <h2>${t('judge_picks_phase')}</h2>
+          <div class="text-xs text-muted">${escapeHtml(currentHack?.name || '')}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">
+          ${phases.map(p => `
+            <button class="btn-block btn-secondary" data-pick-phase="${p.id}" style="text-align:left;padding:14px">
+              <div style="font-weight:700;font-size:1rem">${escapeHtml(p.name)}</div>
+            </button>
+          `).join('')}
+        </div>`;
+
+      content.querySelectorAll('[data-pick-phase]').forEach(b => {
+        b.addEventListener('click', () => {
+          selectedPhaseId = Number(b.dataset.pickPhase);
+          goToTeamList();
+        });
+      });
+      wireHackSwitch();
+    }
+
+    // =============== TEAM LIST ===============
+    async function goToTeamList() {
+      viewMode = 'team-list';
+      await refreshTeamList();
+      renderTeamList();
+      // Poll for score/timer updates every 5s while on the list
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(refreshTeamList, 5000);
+      startCountdown();
+    }
+
+    async function refreshTeamList() {
+      try {
+        const [pt, timers] = await Promise.all([
+          api(`/api/judge/phase-teams?hackathonId=${selectedHackathonId}&phaseId=${selectedPhaseId}`),
+          api(`/api/judge/timers?hackathonId=${selectedHackathonId}&phaseId=${selectedPhaseId}`),
+        ]);
+        phaseData = pt;
+        timersByTeam = {};
+        for (const t of timers) timersByTeam[t.team_id] = t;
+        if (viewMode === 'team-list') renderTeamList();
+      } catch (e) { console.error(e); }
+    }
+
+    function renderTeamList() {
+      viewMode = 'team-list';
+      const content = document.getElementById('content');
+      if (!phaseData) {
+        content.innerHTML = `<div class="card"><div class="empty">${t('loading')}</div></div>`;
+        return;
+      }
+      const { phase, teams } = phaseData;
+      const currentHack = myHackathons.find(h => h.id === selectedHackathonId);
+      const allScored = teams.length > 0 && teams.every(x => x.scored);
+
+      const topBar = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <button class="btn-sm btn-secondary" id="backToPhasesBtn">&larr; ${t('back_to_phases')}</button>
+          <div style="display:flex;gap:6px">
+            <button class="btn-sm btn-secondary" id="liveProgressBtn">📊 ${t('live_progress')}</button>
+            ${myHackathons.length > 1
+              ? `<button class="btn-sm btn-secondary" id="switchHackBtn">${t('switch_hackathon')}</button>`
+              : ''}
+          </div>
+        </div>`;
+
+      if (teams.length === 0) {
+        content.innerHTML = `
+          ${topBar}
+          <div class="card">
+            <h2>${escapeHtml(phase.name)}</h2>
+            <div class="text-xs text-muted">${escapeHtml(currentHack?.name || '')}</div>
+            <div class="empty" style="margin-top:12px">${t('no_teams_assigned')}</div>
+          </div>`;
+        document.getElementById('backToPhasesBtn').addEventListener('click', renderPhasePicker);
+        document.getElementById('liveProgressBtn').addEventListener('click', goToLiveProgress);
+        wireHackSwitch();
+        return;
+      }
+
+      content.innerHTML = `
+        ${topBar}
+        <div class="card">
+          <div class="row-between mb-1">
+            <h2 style="margin:0">${t('your_teams')}</h2>
+            <span class="badge">${escapeHtml(phase.name)}</span>
+          </div>
+          <div class="text-xs text-muted">${escapeHtml(currentHack?.name || '')}</div>
+          <p class="text-sm" style="margin-top:8px">${t('your_teams_desc')}</p>
+          ${allScored ? `<div class="alert alert-success" style="margin-top:10px">${t('all_scored')}</div>` : ''}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">
+          ${teams.map(({ team, scored }) => {
+            const tm = timersByTeam[team.id];
+            const timerBadge = tm
+              ? `<span class="badge badge-accent" style="flex-shrink:0;font-variant-numeric:tabular-nums" data-team-countdown="${team.id}" data-started="${tm.started_at}" data-duration="${tm.duration_seconds}">⏱ …</span>`
+              : '';
+            return `
+              <button class="btn-block btn-secondary" data-score-team="${team.id}" style="text-align:left;padding:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:700;font-size:1rem">${escapeHtml(team.name)}</div>
+                  ${team.description ? `<div class="text-xs text-muted" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(team.description)}</div>` : ''}
+                </div>
+                ${timerBadge}
+                <span class="badge ${scored ? 'badge-success' : ''}" style="flex-shrink:0">
+                  ${scored ? `✓ ${t('scored_badge')}` : t('unscored_badge')}
+                </span>
+              </button>
+            `;
+          }).join('')}
+        </div>`;
+
+      document.getElementById('backToPhasesBtn').addEventListener('click', renderPhasePicker);
+      document.getElementById('liveProgressBtn').addEventListener('click', goToLiveProgress);
+      wireHackSwitch();
+      content.querySelectorAll('[data-score-team]').forEach(b => {
+        b.addEventListener('click', () => openScoringFor(Number(b.dataset.scoreTeam)));
+      });
+      // Timer ticks
+      tickCountdowns();
+    }
+
+    // =============== SCORING FORM ===============
+    async function openScoringFor(teamId) {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      try {
+        scoringTeam = await api(
+          `/api/judge/team-eval?hackathonId=${selectedHackathonId}&phaseId=${selectedPhaseId}&teamId=${teamId}`
+        );
+        viewMode = 'team-score';
+        renderScoringForm();
+      } catch (e) {
+        showAlert(document.getElementById('alert'), e.message);
+      }
+    }
+
+    function backToList() {
+      scoringTeam = null;
+      viewMode = 'team-list';
+      goToTeamList();
+    }
+
+    function renderScoringForm() {
+      viewMode = 'team-score';
+      const data = scoringTeam;
+      if (!data) return backToList();
+
+      const { team, template, phase, existing } = data;
+      scoreState = {};
+      if (existing) {
+        for (const s of existing.scores) {
+          scoreState[s.criterion_id] = { levelId: s.level_id, value: s.value, note: s.note || '' };
+        }
+      }
+
+      const savedBadge = existing ? `<span class="badge badge-success">${t('submitted')}</span>` : '';
+      const currentHack = myHackathons.find(h => h.id === selectedHackathonId);
+      const content = document.getElementById('content');
+      const tm = timersByTeam[team.id];
+      const timerHeader = tm
+        ? `<div data-team-countdown="${team.id}" data-started="${tm.started_at}" data-duration="${tm.duration_seconds}" class="badge badge-accent" style="font-size:1.1rem;padding:8px 14px;font-variant-numeric:tabular-nums">⏱ …</div>`
+        : '';
+
+      content.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <button class="btn-sm btn-secondary" id="backToListBtn">&larr; ${t('back_to_list')}</button>
+          ${timerHeader}
+        </div>
+        <div class="card">
+          <div class="row-between mb-1">
+            <h2 style="margin:0">${escapeHtml(team.name)}</h2>
+            ${savedBadge}
+          </div>
+          ${team.description ? `<p class="text-sm">${escapeHtml(team.description)}</p>` : ''}
+          <div class="text-xs text-muted">
+            ${currentHack ? `<strong>${escapeHtml(currentHack.name)}</strong> · ` : ''}
+            <strong>${escapeHtml(phase.name)}</strong> · ${escapeHtml(template.name)}
+            · ${t('template_total', { n: template.totalMaxPoints })}
+          </div>
+          <div class="text-xs text-muted mt-1">${t('score_each_criterion')}</div>
+        </div>
+        <div id="criteriaForm"></div>
+        <button id="submitBtn" class="btn-block" style="margin-top:12px">
+          ${existing ? t('update_scores') : t('submit_scores')}
+        </button>
+        ${existing
+          ? `<button id="deleteBtn" class="btn-block btn-danger" style="margin-top:8px">🗑 ${t('delete_submission')}</button>`
+          : ''}`;
+
+      renderCriteria(template);
+      document.getElementById('submitBtn').addEventListener('click', submit);
+      document.getElementById('backToListBtn').addEventListener('click', backToList);
+      const delBtn = document.getElementById('deleteBtn');
+      if (delBtn) delBtn.addEventListener('click', deleteSubmission);
+      tickCountdowns();
+    }
+
+    async function deleteSubmission() {
+      if (!scoringTeam) return;
+      if (!confirm(t('confirm_delete_submission'))) return;
+      const alertBox = document.getElementById('alert');
+      const delBtn = document.getElementById('deleteBtn');
+      if (delBtn) delBtn.disabled = true;
+      try {
+        await api(
+          `/api/judge/evaluation?hackathonId=${selectedHackathonId}&phaseId=${scoringTeam.phase.id}&teamId=${scoringTeam.team.id}`,
+          { method: 'DELETE' }
+        );
+        showAlert(alertBox, t('submission_deleted'), 'success');
+        setTimeout(() => { backToList(); }, 600);
+      } catch (e) {
+        showAlert(alertBox, e.message);
+        if (delBtn) delBtn.disabled = false;
+      }
+    }
+
+    // =============== COUNTDOWN TICKER ===============
+    function startCountdown() {
+      if (countdownTimer) clearInterval(countdownTimer);
+      countdownTimer = setInterval(tickCountdowns, 1000);
+    }
+    function tickCountdowns() {
+      const now = Date.now();
+      document.querySelectorAll('[data-team-countdown]').forEach(el => {
+        const started = new Date(el.dataset.started).getTime();
+        const dur = Number(el.dataset.duration) * 1000;
+        const remaining = Math.max(0, started + dur - now);
+        const totalSec = Math.floor(remaining / 1000);
+        const m = Math.floor(totalSec / 60);
+        const s = totalSec % 60;
+        el.textContent = `⏱ ${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+        if (remaining === 0) {
+          el.classList.add('badge-danger');
+          el.classList.remove('badge-accent');
+        }
+      });
+    }
+
+    // =============== LIVE PROGRESS VIEW (v6) ===============
+    async function goToLiveProgress() {
+      viewMode = 'live-progress';
+      if (pollTimer) clearInterval(pollTimer);
+      await refreshProgress();
+      renderProgress();
+      pollTimer = setInterval(async () => {
+        await refreshProgress();
+        if (viewMode === 'live-progress') renderProgress();
+      }, 4000);
+    }
+
+    async function refreshProgress() {
+      try {
+        progressData = await api(
+          `/api/judge/phase-progress?hackathonId=${selectedHackathonId}&phaseId=${selectedPhaseId}`
+        );
+      } catch (e) { console.error(e); }
+    }
+
+    function renderProgress() {
+      const content = document.getElementById('content');
+      if (!progressData) {
+        content.innerHTML = `<div class="card"><div class="empty">${t('loading')}</div></div>`;
+        return;
+      }
+      const { phase, template, teams } = progressData;
+      const max = template?.totalMaxPoints || 0;
+
+      content.innerHTML = `
+        <div style="margin-bottom:10px">
+          <button class="btn-sm btn-secondary" id="backToTeamListBtn">&larr; ${t('back_to_list')}</button>
+        </div>
+        <div class="card">
+          <div class="row-between mb-1">
+            <h2 style="margin:0">${t('panel_progress_title')}</h2>
+            <span class="badge">${escapeHtml(phase.name)}</span>
+          </div>
+          <p class="text-sm">${t('panel_progress_subtitle')}</p>
+        </div>
+        ${teams.map(t => renderTeamProgressCard(t, template, max)).join('')}
+      `;
+
+      document.getElementById('backToTeamListBtn').addEventListener('click', () => {
+        if (pollTimer) clearInterval(pollTimer);
+        goToTeamList();
+      });
+
+      content.querySelectorAll('[data-toggle-breakdown]').forEach(b => {
+        b.addEventListener('click', () => {
+          const key = b.dataset.toggleBreakdown;
+          const target = document.getElementById(`breakdown-${key}`);
+          if (!target) return;
+          const hidden = target.classList.toggle('hidden');
+          b.textContent = hidden ? t('show_full_breakdown') : t('hide_full_breakdown');
+        });
+      });
+    }
+
+    function renderTeamProgressCard(teamEntry, template, max) {
+      const { team, judges, aggregateTotal, judgeCount, expectedJudgeCount, yourScored } = teamEntry;
+      const critById = template ? new Map(template.criteria.map(c => [c.id, c])) : new Map();
+      const lvById = new Map();
+      if (template) for (const c of template.criteria) for (const lv of (c.levels||[])) lvById.set(lv.id, lv);
+
+      const yourEntry = judges.find(j => j.isYou);
+      const yourTotal = yourEntry?.totalPoints;
+
+      return `
+        <div class="card" style="margin-top:10px">
+          <div class="row-between mb-1">
+            <h3 style="margin:0">${escapeHtml(team.name)}</h3>
+            <span class="badge ${yourScored ? 'badge-success' : ''}">${yourScored ? `✓ ${t('scored_badge')}` : t('unscored_badge')}</span>
+          </div>
+          <div class="text-xs text-muted">${t('judges_progress', {done: judgeCount, total: expectedJudgeCount})}</div>
+
+          <div style="display:flex;gap:14px;margin-top:8px;flex-wrap:wrap">
+            <div>
+              <div class="text-xs text-muted">${t('your_score_label')}</div>
+              <div style="font-size:1.1rem;font-weight:700">${yourTotal != null ? fmt(yourTotal,1) : '—'}<span class="text-xs text-muted"> / ${max}</span></div>
+            </div>
+            <div>
+              <div class="text-xs text-muted">${t('aggregate_label')}</div>
+              <div style="font-size:1.1rem;font-weight:700">${aggregateTotal != null ? fmt(aggregateTotal,1) : '—'}<span class="text-xs text-muted"> / ${max}</span></div>
+            </div>
+          </div>
+
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
+            ${judges.map(j => `
+              <div style="border-bottom:1px solid var(--border);padding:6px 0">
+                <div class="row-between">
+                  <div>
+                    <strong>${escapeHtml(j.judgeName)}</strong>
+                    ${j.isYou ? `<span class="badge badge-accent" style="margin-left:6px">${t('you_label')}</span>` : ''}
+                  </div>
+                  <div>
+                    ${j.submitted
+                      ? `<span class="badge badge-success">${fmt(j.totalPoints,1)} / ${max}</span>`
+                      : `<span class="badge">${t('pending')}</span>`}
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          ${judges.some(j => j.submitted) ? `
+            <button class="btn-sm btn-secondary" data-toggle-breakdown="${team.id}" style="margin-top:8px">${t('show_full_breakdown')}</button>
+            <div id="breakdown-${team.id}" class="hidden" style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px">
+              ${renderProgressBreakdown(judges.filter(j => j.submitted), critById, lvById)}
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    function renderProgressBreakdown(submittedJudges, critById, lvById) {
+      const allCritIds = [...critById.keys()];
+      return `
+        <table style="width:100%;border-collapse:collapse;font-size:.85rem">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border)">
+              <th style="text-align:left;padding:4px 6px">Criterion</th>
+              ${submittedJudges.map(j => `
+                <th style="text-align:right;padding:4px 6px;${j.isYou ? 'color:var(--accent);font-weight:700' : ''}">
+                  ${escapeHtml(j.judgeName.split(' ')[0])}${j.isYou ? ' ★' : ''}
+                </th>
+              `).join('')}
+            </tr>
+          </thead>
+          <tbody>
+            ${allCritIds.map(cid => {
+              const c = critById.get(cid);
+              return `
+                <tr style="border-bottom:1px solid var(--border)">
+                  <td style="padding:4px 6px">${escapeHtml(c.label)}</td>
+                  ${submittedJudges.map(j => {
+                    const s = j.scores.find(x => x.criterionId === cid);
+                    const lv = s?.levelId ? lvById.get(s.levelId) : null;
+                    return `<td style="text-align:right;padding:4px 6px;font-variant-numeric:tabular-nums">
+                      ${s ? `${s.value}<span class="text-xs text-muted">/${c.max_points}</span>${lv ? `<div class="text-xs text-muted">${escapeHtml(lv.label)}</div>` : ''}` : '—'}
+                    </td>`;
+                  }).join('')}
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function renderCriteria(template) {
+      const host = document.getElementById('criteriaForm');
+      const chunks = [];
+      for (const sec of template.sections) {
+        if (sec.name) chunks.push(`<div class="criterion-section-title">${escapeHtml(sec.name)}</div>`);
+        for (const c of sec.criteria) chunks.push(renderCriterionCard(c));
+      }
+      host.innerHTML = chunks.join('');
+      wireCriteria(template);
+    }
+
+    function renderCriterionCard(c) {
+      const existing = scoreState[c.id];
+      const selectedLevelId = existing?.levelId ?? null;
+      const selectedValue = existing?.value ?? null;
+      const note = existing?.note || '';
+      const hasRubric = (c.levels && c.levels.length > 0);
+
+      let levelsHtml = '';
+      if (hasRubric) {
+        levelsHtml = `
+          <div class="score-section">
+            <div class="score-section-label">${t('select_level')}</div>
+            <div class="level-grid">
+              ${c.levels.map((lv) => `
+                <div class="level-card" data-crit="${c.id}" data-level="${lv.id}"
+                     aria-pressed="${selectedLevelId === lv.id ? 'true' : 'false'}">
+                  <div class="level-head">
+                    <div class="level-name">${escapeHtml(lv.label)}</div>
+                    <div class="level-range">${lv.min_points}–${lv.max_points} pts</div>
+                  </div>
+                  ${lv.description ? `<div class="level-desc">${escapeHtml(lv.description)}</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      }
+
+      let pickerHtml = '';
+      if (hasRubric && selectedLevelId) {
+        const lv = c.levels.find((l) => l.id === selectedLevelId);
+        pickerHtml = `
+          <div class="score-section" data-score-picker="${c.id}">
+            <div class="score-section-label">${t('pick_exact_score')} (${t('points_range', { min: lv.min_points, max: lv.max_points })})</div>
+            <div class="score-buttons">
+              ${Array.from({ length: lv.max_points - lv.min_points + 1 }, (_, i) => lv.min_points + i)
+                .map(v => `<button class="score-btn" data-crit="${c.id}" data-val="${v}" aria-pressed="${selectedValue === v ? 'true' : 'false'}">${v}</button>`)
+                .join('')}
+            </div>
+          </div>`;
+      } else if (!hasRubric) {
+        pickerHtml = `
+          <div class="score-section">
+            <div class="score-section-label">${t('pick_exact_score')} (0–${c.max_points})</div>
+            <div class="score-buttons">
+              ${Array.from({ length: c.max_points + 1 }, (_, i) => i)
+                .map(v => `<button class="score-btn" data-crit="${c.id}" data-val="${v}" aria-pressed="${selectedValue === v ? 'true' : 'false'}">${v}</button>`)
+                .join('')}
+            </div>
+          </div>`;
+      }
+
+      const noteUI = `
+        <button class="note-toggle" data-note-toggle="${c.id}" type="button">
+          ${note ? t('edit_note') : t('add_note')}
+        </button>
+        <textarea class="note-field ${note ? '' : 'hidden'}" data-note="${c.id}"
+          placeholder="${t('note_placeholder')}" style="margin-top:6px">${escapeHtml(note)}</textarea>`;
+
+      return `
+        <div class="criterion-card" data-card="${c.id}">
+          <div class="label-row">
+            <div class="crit-name">${escapeHtml(c.label)}</div>
+            <div class="w">0–${c.max_points} pts</div>
+          </div>
+          ${c.description ? `<div class="desc">${escapeHtml(c.description)}</div>` : ''}
+          ${levelsHtml}
+          ${pickerHtml}
+          ${noteUI}
+        </div>`;
+    }
+
+    function wireCriteria(template) {
+      const host = document.getElementById('criteriaForm');
+      host.querySelectorAll('.level-card').forEach((card) => {
+        card.addEventListener('click', () => {
+          const cid = Number(card.dataset.crit);
+          const lid = Number(card.dataset.level);
+          const crit = template.criteria.find((c) => c.id === cid);
+          const lv = crit.levels.find((l) => l.id === lid);
+          const prev = scoreState[cid];
+          let value = prev?.value;
+          if (value === undefined || value === null || value < lv.min_points || value > lv.max_points) value = null;
+          scoreState[cid] = { levelId: lid, value, note: prev?.note || '' };
+          updateCriterionCard(template, cid);
+        });
+      });
+      host.querySelectorAll('.score-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cid = Number(btn.dataset.crit);
+          const v = Number(btn.dataset.val);
+          const prev = scoreState[cid] || {};
+          scoreState[cid] = { ...prev, value: v };
+          host.querySelectorAll(`.score-btn[data-crit="${cid}"]`)
+            .forEach((b) => b.setAttribute('aria-pressed', Number(b.dataset.val) === v ? 'true' : 'false'));
+        });
+      });
+      host.querySelectorAll('[data-note-toggle]').forEach((tog) => {
+        tog.addEventListener('click', () => {
+          const cid = tog.dataset.noteToggle;
+          const field = host.querySelector(`[data-note="${cid}"]`);
+          field.classList.toggle('hidden');
+          if (!field.classList.contains('hidden')) field.focus();
+        });
+      });
+      host.querySelectorAll('[data-note]').forEach((f) => {
+        f.addEventListener('input', () => {
+          const cid = Number(f.dataset.note);
+          const prev = scoreState[cid] || {};
+          scoreState[cid] = { ...prev, note: f.value };
+        });
+      });
+    }
+
+    function updateCriterionCard(template, cid) {
+      const card = document.querySelector(`[data-card="${cid}"]`);
+      if (!card) return;
+      const c = template.criteria.find((x) => x.id === cid);
+      card.outerHTML = renderCriterionCard(c);
+      wireCriteria(template);
+    }
+
+    async function submit() {
+      const alertBox = document.getElementById('alert');
+      alertBox.innerHTML = '';
+      const { template } = scoringTeam;
+      const scores = [];
+      for (const c of template.criteria) {
+        const s = scoreState[c.id];
+        if (!s || s.value === undefined || s.value === null) {
+          showAlert(alertBox, t('please_score_all', { label: c.label }));
+          return;
+        }
+        scores.push({ criterionId: c.id, levelId: s.levelId || null, value: s.value, note: s.note || null });
+      }
+      const btn = document.getElementById('submitBtn');
+      btn.disabled = true;
+      try {
+        await api('/api/judge/submit', {
+          method: 'POST',
+          body: {
+            hackathonId: selectedHackathonId,
+            teamId: scoringTeam.team.id,
+            phaseId: scoringTeam.phase.id,
+            scores,
+          },
+        });
+        showAlert(alertBox, t('scores_submitted'), 'success');
+        setTimeout(() => { backToList(); }, 600);
+      } catch (e) {
+        showAlert(alertBox, e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function wireHackSwitch() {
+      const b = document.getElementById('switchHackBtn');
+      if (b) b.addEventListener('click', () => {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        selectedHackathonId = null;
+        selectedPhaseId = null;
+        phases = [];
+        phaseData = null;
+        renderHackathonPicker();
+      });
+    }
+  </script>
+</body>
+</html>
